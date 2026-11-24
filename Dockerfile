@@ -1,5 +1,6 @@
 # Build stage
-FROM rust:latest AS builder
+# Bookworm-based so the glibc matches the debian:bookworm-slim runtime stage.
+FROM rust:1.100-bookworm AS builder
 
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
