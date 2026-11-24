@@ -69,7 +69,6 @@ pub struct RefreshTokenResponse {
 #[derive(Deserialize, ToSchema)]
 pub struct ForgotPasswordApi {
     #[schema(example = "user@example.com")]
-    #[schema(example = "user@example.com")]
     pub email: String,
     #[schema(example = "tenant_namespace")]
     pub namespace: String,
