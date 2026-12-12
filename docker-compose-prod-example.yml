@@ -36,13 +36,10 @@ services:
       DATABASE_URL: ${DATABASE_URL}
       JWT_SECRET: ${JWT_SECRET}
       LOG_LEVEL: ${LOG_LEVEL:-info}
-      SMTP_USERNAME: ${SMTP_USERNAME}
-      SMTP_PASSWORD: ${SMTP_PASSWORD}
-      SMTP_HOST: ${SMTP_HOST}
-      SMTP_PORT: ${SMTP_PORT:-587}
-      FROM_EMAIL: ${FROM_EMAIL}
-      FROM_NAME: ${FROM_NAME:-KeyRunes}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:3000}
+      KEYRUNES_EMAIL_KEY_FILE: ${KEYRUNES_EMAIL_KEY_FILE:-/run/secrets/keyrunes_email_key}
+      KEYRUNES_SMTP_ALLOWED_HOSTS: ${KEYRUNES_SMTP_ALLOWED_HOSTS:-}
+    volumes:
+      - ${KEYRUNES_EMAIL_KEY_PATH:-./secrets/keyrunes_email_key}:/run/secrets/keyrunes_email_key:ro
     ports:
       - "3000:3000"
     restart: unless-stopped

@@ -94,6 +94,71 @@ docker-compose down
 ```
 ---
 
+## E-mail configuration (password reset)
+
+The server no longer reads SMTP settings from environment variables. Each
+organization has one e-mail profile stored in the database, and the SMTP
+password is encrypted with an operator-managed keyring.
+
+1. Create a keyring file (32 random bytes per version, hex encoded) and keep it
+   outside the database and outside the SMTP settings, for example in a secret
+   manager or a read-only mounted file:
+
+   ```bash
+   mkdir -p secrets && chmod 700 secrets
+   printf '1:%s\n' "$(openssl rand -hex 32)" > secrets/keyrunes_email_key
+   chmod 600 secrets/keyrunes_email_key
+   export KEYRUNES_EMAIL_KEY_FILE="$PWD/secrets/keyrunes_email_key"
+   ```
+
+2. Configure the profile for an organization (the SMTP password is read from
+   stdin, never from an argument):
+
+   ```bash
+   printf '%s\n' "$EMAIL_PASSWORD" | cargo run --bin cli -- email-config set \
+     --namespace public --host smtp.example.com --port 587 \
+     --username noreply@example.com --from-email noreply@example.com \
+     --from-name KeyRunes --password-stdin \
+     --reset-base-url https://app.example.com
+   ```
+
+   Use `--allow-tenant-use` only on the `public` organization to let tenants
+   without their own profile share the public transport. Tenants never see the
+   public credentials.
+
+3. Inspect, disable or rotate:
+
+   ```bash
+   cargo run --bin cli -- email-config show --namespace public
+   cargo run --bin cli -- email-config disable --namespace public
+   printf '%s\n' "$NEW_EMAIL_PASSWORD" | cargo run --bin cli -- email-config rotate-secret --namespace public --password-stdin
+   cargo run --bin cli -- email-config rotate-key --namespace public
+   ```
+
+   `rotate-key` re-encrypts the stored secret with the highest key version in
+   the keyring, without restarting the server.
+
+The password reset link always uses the origin organization's configured
+base URL (`email_config.reset_base_url`, then `organizations.base_url`, then the
+organization-scoped `BASE_URL` setting). It never uses the request `Host`
+header or an implicit `localhost`. Without a profile the server still starts
+and login works normally; only password-reset delivery is unavailable.
+
+### Deployment order and rollback
+
+1. Run the migrations first (they add `email_config` to the `public` schema and
+   to every existing tenant schema; new tenants get it from
+   `migrations/tenant/001_init_tenant.sql`).
+2. Mount the keyring file and provision each organization's profile with
+   `email-config set`, then verify the reset base URL and send a test reset.
+3. Only then deploy the new server build and remove the old SMTP/`FROM_*`/
+   `FRONTEND_URL` variables. Nothing imports them automatically.
+4. Rollback: keep the `email_config` tables, redeploy the previous server
+   version and restore its previous SMTP configuration from the secret manager.
+   No data migration is needed in either direction.
+
+---
+
 ## Project Structure (Planned)
 
 /src
