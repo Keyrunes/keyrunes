@@ -71,6 +71,12 @@ commit_preprocessors = [
     # Check spelling of the commit message using https://github.com/crate-ci/typos.
     # If the spelling is incorrect, it will be fixed automatically.
     #{ pattern = '.*', replace_command = 'typos --write-changes -' },
+    # Project rule: commit messages are written in English. These three commits
+    # predate the rule being enforced; translate them for the changelog only,
+    # without rewriting published history.
+    { pattern = '^chore\(release\): v0\.4\.4 com Rust 1\.100 e deps na última versão \(reqwest 0\.13, rstest 0\.29, goose 0\.19\), patch advisories cookie/url$', replace = "chore(release): v0.4.4 with Rust 1.100 and deps on the latest versions (reqwest 0.13, rstest 0.29, goose 0.19), patch cookie/url advisories" },
+    { pattern = '^chore\(release\): v0\.4\.5 com lettre 0\.11\.26 e serde_json 1\.0\.157 \(corrige RUSTSEC-2026-0665\.\.0669, 0649, 0650, 0659\)$', replace = "chore(release): v0.4.5 with lettre 0.11.26 and serde_json 1.0.157 (fixes RUSTSEC-2026-0665..0669, 0649, 0650, 0659)" },
+    { pattern = '^build\(docker\): fixa builder em rust:1\.100-bookworm pra alinhar glibc com o runtime bookworm$', replace = "build(docker): pin the builder to rust:1.100-bookworm to align glibc with the bookworm runtime" },
 ]
 # Prevent commits that are breaking from being excluded by commit parsers.
 protect_breaking_commits = false
