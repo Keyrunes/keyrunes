@@ -8,9 +8,16 @@ message; to change the shape, edit `cliff.toml`.
 
 ## [0.5.0] - 2026-12-12
 
+### 🚀 Features
+
+- *(email)* Persist protected SMTP profiles per organization
+- *(email)* Resolve password reset mail from the database
+
 ### 📚 Documentation
 
 - *(changelog)* Restore the 0.4.4 and 0.4.5 release sections
+- *(changelog)* Fold the follow-up commits into the 0.5.0 section
+- *(email)* Document database-backed SMTP configuration
 
 ### ⚙️ Miscellaneous Tasks
 
