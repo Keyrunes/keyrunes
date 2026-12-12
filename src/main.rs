@@ -23,10 +23,14 @@ use keyrunes::handler::rate_limit::{RateLimiter, rate_limit_middleware};
 
 use keyrunes::repository::sqlx_impl::PgOrganizationRepository;
 use keyrunes::repository::sqlx_impl::PgSettingsRepository;
+use keyrunes::services::email_cipher::EmailCipher;
+use keyrunes::services::email_config_service::EmailConfigService;
+use keyrunes::services::email_service::PasswordResetMailer;
 use keyrunes::services::organization_service::OrganizationService;
 use keyrunes::services::user_service::SettingsService;
 use repository::sqlx_impl::{
-    PgGroupRepository, PgPasswordResetRepository, PgPolicyRepository, PgUserRepository,
+    PgEmailConfigRepository, PgGroupRepository, PgPasswordResetRepository, PgPolicyRepository,
+    PgUserRepository,
 };
 use services::{
     email_service::EmailService, group_service::GroupService, jwt_service::JwtService,
@@ -117,23 +121,39 @@ async fn main() -> anyhow::Result<()> {
     }
     let jwt_service = Arc::new(JwtService::new(&jwt_secret));
     let settings_repo = Arc::new(PgSettingsRepository::new(pool.clone()));
-    let settings_service = Arc::new(SettingsService::new(settings_repo));
+    let settings_service = Arc::new(SettingsService::new(settings_repo.clone()));
 
     let mut tera = Tera::new();
     tera.load_from_glob("templates/**/*")
         .expect("Error to load templates");
     tracing::info!("✅ Templates loaded with success");
 
-    let email_service = match EmailService::from_env(tera.clone().into()) {
-        Ok(service) => {
-            tracing::info!("✅ Email service configured");
-            Some(Arc::new(service))
+    // E-mail configuration is read from the database on every send. The
+    // external key is optional: without it the server still starts, logs in
+    // users and simply cannot deliver password-reset e-mails.
+    let email_config_repo = Arc::new(PgEmailConfigRepository::new(pool.clone()));
+    let mailer: Option<Arc<dyn PasswordResetMailer>> = match EmailCipher::from_env() {
+        Ok(Some(cipher)) => {
+            let config_service = Arc::new(EmailConfigService::new(
+                email_config_repo,
+                organization_repo.clone(),
+                settings_repo.clone(),
+                Arc::new(cipher),
+            ));
+            tracing::info!("✅ Email configuration loaded from the database");
+            Some(Arc::new(EmailService::new(
+                config_service,
+                Arc::new(tera.clone()),
+            )))
+        }
+        Ok(None) => {
+            tracing::warn!(
+                "⚠️  Email encryption key not configured (KEYRUNES_EMAIL_KEY_FILE); password reset e-mails are disabled."
+            );
+            None
         }
         Err(e) => {
-            tracing::warn!(
-                "⚠️  Email service not configured: {}. Password reset tokens will be generated but emails won't be sent.",
-                e
-            );
+            tracing::warn!("⚠️  Email encryption key could not be loaded: {}", e);
             None
         }
     };
@@ -172,7 +192,7 @@ async fn main() -> anyhow::Result<()> {
         password_reset_repo,
         jwt_service.clone(),
         settings_service,
-        email_service,
+        mailer,
     ));
     let cleanup_service = user_service.clone();
     let organization_service = Arc::new(OrganizationService::new(

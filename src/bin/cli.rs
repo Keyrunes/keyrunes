@@ -1,21 +1,22 @@
 use clap::{Parser, Subcommand};
-use keyrunes::NewPasswordResetToken;
 use keyrunes::OrganizationRepository;
-use keyrunes::PasswordResetRepository;
 use keyrunes::UserRepository;
 use keyrunes::constants::{DEFAULT_NAMESPACE, SUPERADMIN_GROUP};
 use keyrunes::jwt_service::JwtService;
 use keyrunes::repository::sqlx_impl::PgUserRepository;
-use keyrunes::services::email_service::EmailService;
+use keyrunes::services::email_cipher::EmailCipher;
+use keyrunes::services::email_config_service::{EmailConfigService, EmailProfileInput};
+use keyrunes::services::email_service::{EmailService, PasswordResetMailer};
 use keyrunes::services::group_service::{CreateGroupRequest, GroupService};
 use keyrunes::services::organization_service::{CreateOrganizationRequest, OrganizationService};
-use keyrunes::services::user_service::{RegisterRequest, UserService};
+use keyrunes::services::user_service::{ForgotPasswordRequest, RegisterRequest, UserService};
 use keyrunes::sqlx_impl::{
-    PgGroupRepository, PgOrganizationRepository, PgPasswordResetRepository, PgSettingsRepository,
+    PgEmailConfigRepository, PgGroupRepository, PgOrganizationRepository,
+    PgPasswordResetRepository, PgSettingsRepository,
 };
 use keyrunes::user_service::{AdminChangePasswordRequest, SettingsService};
+use secrecy::SecretString;
 use sqlx::PgPool;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tera::Tera;
 use tracing_subscriber::filter::LevelFilter;
@@ -133,8 +134,67 @@ enum Commands {
         #[clap(long)]
         namespace: String,
     },
+    /// Manage the per-organization e-mail configuration stored in the database
+    EmailConfig {
+        #[clap(subcommand)]
+        action: EmailConfigAction,
+    },
     /// Run database migrations
     Migrate,
+}
+
+#[derive(Subcommand)]
+enum EmailConfigAction {
+    /// Create or update the profile. The SMTP password is read from stdin,
+    /// never from an argument; when omitted on edit the stored secret is kept.
+    Set {
+        #[clap(long, default_value = "public")]
+        namespace: String,
+        #[clap(long)]
+        host: String,
+        #[clap(long)]
+        port: u16,
+        #[clap(long)]
+        username: String,
+        #[clap(long)]
+        from_email: String,
+        #[clap(long)]
+        from_name: String,
+        /// Read the SMTP password from stdin (a line of text).
+        #[clap(long)]
+        password_stdin: bool,
+        /// Only valid for the public organization.
+        #[clap(long)]
+        allow_tenant_use: bool,
+        /// Base URL used to build the reset link for this organization.
+        #[clap(long)]
+        reset_base_url: Option<String>,
+        /// Store the profile disabled instead of enabled.
+        #[clap(long)]
+        disabled: bool,
+    },
+    /// Show the stored profile with the secret masked.
+    Show {
+        #[clap(long, default_value = "public")]
+        namespace: String,
+    },
+    /// Disable the profile of an organization.
+    Disable {
+        #[clap(long, default_value = "public")]
+        namespace: String,
+    },
+    /// Replace the SMTP password, re-encrypting it with the active key.
+    RotateSecret {
+        #[clap(long, default_value = "public")]
+        namespace: String,
+        #[clap(long)]
+        password_stdin: bool,
+    },
+    /// Re-encrypt the stored secret with the active encryption key version.
+    RotateKey {
+        #[clap(long, default_value = "public")]
+        namespace: String,
+    },
 }
 
 #[tokio::main]
@@ -169,9 +229,29 @@ async fn main() -> anyhow::Result<()> {
 
     let jwt_service = Arc::new(JwtService::new(&jwt_secret));
     let settings_repo = Arc::new(PgSettingsRepository::new(pool.clone()));
-    let settings_service = Arc::new(SettingsService::new(settings_repo));
+    let settings_service = Arc::new(SettingsService::new(settings_repo.clone()));
 
-    let email_service = EmailService::from_env(_tera.clone()).ok().map(Arc::new);
+    let email_config_repo = Arc::new(PgEmailConfigRepository::new(pool.clone()));
+    let email_config_service: Option<Arc<EmailConfigService>> = match EmailCipher::from_env() {
+        Ok(Some(cipher)) => Some(Arc::new(EmailConfigService::new(
+            email_config_repo.clone(),
+            org_repo.clone(),
+            settings_repo.clone(),
+            Arc::new(cipher),
+        ))),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!("Email configuration unavailable: {}", e);
+            None
+        }
+    };
+    let mailer: Option<Arc<dyn PasswordResetMailer>> =
+        email_config_service.as_ref().map(|config_service| {
+            Arc::new(EmailService::new(
+                config_service.clone(),
+                Arc::new((*_tera).clone()),
+            )) as Arc<dyn PasswordResetMailer>
+        });
 
     let service = Arc::new(UserService::new(
         user_repo,
@@ -180,7 +260,7 @@ async fn main() -> anyhow::Result<()> {
         password_reset_repo.clone(),
         jwt_service.clone(),
         settings_service,
-        email_service.clone(),
+        mailer.clone(),
     ));
 
     match cli.command {
@@ -286,61 +366,18 @@ async fn main() -> anyhow::Result<()> {
 
             let user = res.unwrap();
 
-            let user_group = service
-                .get_user_group_names(user.user_id, DEFAULT_NAMESPACE)
-                .await?;
-
-            let jwt_generated_token = jwt_service
-                .generate_token(
-                    user.user_id,
-                    user.username.as_str(),
-                    user.email.as_str(),
-                    user_group,
+            // Reuse the exact server flow: resolve the origin's profile and
+            // reset URL from the database, deliver the e-mail and never print
+            // the token or the link.
+            match service
+                .forgot_password(
+                    ForgotPasswordRequest { email: user.email },
                     DEFAULT_NAMESPACE,
-                    user.organization_id,
                 )
-                .map_err(|err| tracing::error!("Error generating token: {}", err));
-
-            let expires_at = chrono::Utc::now() + chrono::Duration::seconds(3600);
-
-            let new_password_token = NewPasswordResetToken {
-                user_id: user.user_id,
-                token: jwt_generated_token.unwrap(),
-                expires_at,
-            };
-
-            let password_reset_token = service
-                .password_reset_repo
-                .create_reset_token(new_password_token, DEFAULT_NAMESPACE)
-                .await?;
-
-            let base_url_settings: HashMap<String, String> = HashMap::from_iter(
-                &mut service
-                    .settings_service
-                    .get_all_settings(DEFAULT_NAMESPACE)
-                    .await?
-                    .iter()
-                    .map(|setting| (setting.key.clone(), setting.value.clone())),
-            );
-
-            let default_url = "http://localhost:3000".to_string();
-            let base_url = base_url_settings.get("BASE_URL").unwrap_or(&default_url);
-
-            tracing::info!("Generated reset url for user {} below", username);
-            tracing::info!(
-                "reset url {}?token={}",
-                base_url,
-                password_reset_token.token
-            );
-
-            if let Some(email_svc) = email_service {
-                match email_svc
-                    .send_password_reset_email(&user.email, &password_reset_token.token)
-                    .await
-                {
-                    Ok(_) => tracing::info!("Recovery email sent to {}", user.email),
-                    Err(e) => eprintln!("Error sending email: {}", e),
-                }
+                .await
+            {
+                Ok(_) => tracing::info!("Password reset e-mail sent"),
+                Err(e) => eprintln!("Password reset failed: {}", e),
             }
         }
         Commands::SetUserPassword {
@@ -630,6 +667,10 @@ async fn main() -> anyhow::Result<()> {
                 Err(e) => eprintln!("Error finding organization: {}", e),
             }
         }
+        Commands::EmailConfig { action } => {
+            let config_service = require_email_config_service(email_config_service.as_ref())?;
+            run_email_config(action, &config_service).await?;
+        }
         Commands::Migrate => {
             tracing::info!("🏃 Running migrations...");
             match sqlx::migrate!("./migrations").run(&pool).await {
@@ -642,6 +683,140 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Email administration requires both database access and the encryption key
+/// file, so the CLI process itself is the authorized operator boundary.
+fn require_email_config_service(
+    service: Option<&Arc<EmailConfigService>>,
+) -> anyhow::Result<Arc<EmailConfigService>> {
+    service.cloned().ok_or_else(|| {
+        anyhow::anyhow!(
+            "email configuration is unavailable: set KEYRUNES_EMAIL_KEY_FILE to a protected key file"
+        )
+    })
+}
+
+/// Read the SMTP password from stdin. It is never accepted as a CLI argument,
+/// so it cannot leak through the process list or shell history.
+fn read_secret_from_stdin() -> anyhow::Result<SecretString> {
+    use std::io::{BufRead, Write};
+
+    eprint!("SMTP password (read from stdin): ");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line)?;
+    let secret = line.trim_end_matches(['\r', '\n']).to_string();
+    if secret.is_empty() {
+        return Err(anyhow::anyhow!("the SMTP password must not be empty"));
+    }
+    Ok(SecretString::from(secret))
+}
+
+async fn run_email_config(
+    action: EmailConfigAction,
+    service: &EmailConfigService,
+) -> anyhow::Result<()> {
+    match action {
+        EmailConfigAction::Set {
+            namespace,
+            host,
+            port,
+            username,
+            from_email,
+            from_name,
+            password_stdin,
+            allow_tenant_use,
+            reset_base_url,
+            disabled,
+        } => {
+            let password = if password_stdin {
+                Some(read_secret_from_stdin()?)
+            } else {
+                None
+            };
+            let masked = service
+                .set_profile(
+                    &namespace,
+                    EmailProfileInput {
+                        enabled: !disabled,
+                        host,
+                        port,
+                        username,
+                        password,
+                        from_email,
+                        from_name,
+                        allow_tenant_use,
+                        reset_base_url,
+                    },
+                )
+                .await?;
+            println!(
+                "Saved e-mail profile for organization {} (enabled={}, secret={})",
+                masked.organization_id,
+                masked.enabled,
+                if masked.has_password {
+                    "stored"
+                } else {
+                    "unchanged"
+                }
+            );
+        }
+        EmailConfigAction::Show { namespace } => match service.show(&namespace).await? {
+            Some(masked) => {
+                println!("organization_id: {}", masked.organization_id);
+                println!("enabled: {}", masked.enabled);
+                println!("host: {}", masked.host);
+                println!("port: {}", masked.port);
+                println!("username: {}", masked.username);
+                println!(
+                    "password: {}",
+                    if masked.has_password {
+                        "********"
+                    } else {
+                        "not set"
+                    }
+                );
+                println!("from_email: {}", masked.from_email);
+                println!("from_name: {}", masked.from_name);
+                println!("allow_tenant_use: {}", masked.allow_tenant_use);
+                println!(
+                    "reset_base_url: {}",
+                    masked
+                        .reset_base_url
+                        .as_deref()
+                        .unwrap_or("<from organization/settings>")
+                );
+                println!("key_version: {}", masked.key_version);
+            }
+            None => println!("No e-mail profile stored for namespace '{}'", namespace),
+        },
+        EmailConfigAction::Disable { namespace } => {
+            service.disable(&namespace).await?;
+            println!("E-mail profile disabled for namespace '{}'", namespace);
+        }
+        EmailConfigAction::RotateSecret {
+            namespace,
+            password_stdin,
+        } => {
+            if !password_stdin {
+                return Err(anyhow::anyhow!(
+                    "pass --password-stdin to provide the new SMTP password"
+                ));
+            }
+            let password = read_secret_from_stdin()?;
+            service.rotate_secret(&namespace, password).await?;
+            println!("SMTP password replaced for namespace '{}'", namespace);
+        }
+        EmailConfigAction::RotateKey { namespace } => {
+            service.rotate_encryption_key(&namespace).await?;
+            println!(
+                "Stored secret re-encrypted with the active key for namespace '{}'",
+                namespace
+            );
+        }
+    }
     Ok(())
 }
 
@@ -662,7 +837,7 @@ mod tests {
     type Store<T> = Arc<Mutex<Vec<T>>>;
     type UserStore = Store<User>;
 
-    async fn setup_cli_test_db() {
+    async fn setup_cli_test_db() -> (PgPool, String) {
         dotenvy::dotenv().ok();
         let db_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
             std::env::var("DATABASE_URL")
@@ -697,6 +872,8 @@ mod tests {
 
         sqlx::query("INSERT INTO user_groups (user_id, group_id, assigned_at) VALUES (1, 1, NOW()) ON CONFLICT (user_id, group_id) DO NOTHING")
              .execute(&pool).await.expect("Failed to assign group");
+
+        (pool, db_url)
     }
 
     const USERNAME: &str = "admin";
@@ -920,6 +1097,9 @@ mod tests {
             Ok(())
         }
         async fn cleanup_expired_tokens_all(&self) -> anyhow::Result<u64> {
+            Ok(0)
+        }
+        async fn delete_reset_token(&self, _token: &str, _namespace: &str) -> anyhow::Result<u64> {
             Ok(0)
         }
     }
@@ -1266,7 +1446,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_recover_user_with_url_successfully() {
+    async fn test_recover_user_never_prints_reset_link() {
         setup_cli_test_db().await;
         let db_url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| {
             std::env::var("DATABASE_URL")
@@ -1280,15 +1460,15 @@ mod tests {
             .expect("Failed to execute command");
 
         let stdout = String::from_utf8(output.stdout).unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
 
-        if !output.status.success() {
-            println!(
-                "Command failed: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
         assert!(output.status.success());
-        assert!(stdout.contains("http://localhost:3000"));
+        // The token and the reset link must never reach stdout/stderr.
+        assert!(!stdout.contains("http://localhost:3000"));
+        assert!(!stdout.contains("token="));
+        assert!(!stderr.contains("token="));
+        assert!(!stdout.contains("reset-password?"));
+        assert!(!stderr.contains("reset-password?"));
     }
 
     #[tokio::test]
@@ -1311,5 +1491,104 @@ mod tests {
 
         assert!(!output.status.success());
         assert!(stderr.contains(format!("User {} not found", err).as_str()));
+    }
+
+    #[test]
+    fn email_config_port_must_fit_in_u16() {
+        let base = [
+            "cli",
+            "email-config",
+            "set",
+            "--host",
+            "smtp.example.com",
+            "--username",
+            "smtp-user",
+            "--from-email",
+            "sender@example.com",
+            "--from-name",
+            "Keyrunes",
+            "--port",
+        ];
+        let mut valid = base.to_vec();
+        valid.push("65535");
+        assert!(Cli::try_parse_from(valid).is_ok());
+
+        let mut too_large = base.to_vec();
+        too_large.push("65536");
+        assert!(Cli::try_parse_from(too_large).is_err());
+    }
+
+    #[test]
+    fn email_config_commands_require_the_encryption_key() {
+        let error = match require_email_config_service(None) {
+            Ok(_) => panic!("expected an error without the encryption key"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("KEYRUNES_EMAIL_KEY_FILE"));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn email_config_reads_only_the_database_not_the_environment() {
+        use keyrunes::repository::EmailConfigRepository;
+        use std::os::unix::fs::PermissionsExt;
+
+        let (pool, db_url) = setup_cli_test_db().await;
+        let cipher = EmailCipher::from_keys(std::collections::BTreeMap::from([(1, [3u8; 32])]))
+            .expect("cipher");
+        let secret = cipher.encrypt(b"db-secret", 1).expect("encrypt");
+        PgEmailConfigRepository::new(pool.clone())
+            .upsert(
+                keyrunes::repository::NewEmailConfig {
+                    organization_id: 1,
+                    enabled: true,
+                    host: "smtp.db.test".to_string(),
+                    port: 2525,
+                    username: "db-user".to_string(),
+                    password_ciphertext: secret.ciphertext,
+                    password_nonce: secret.nonce,
+                    key_version: secret.key_version,
+                    from_email: "db@example.com".to_string(),
+                    from_name: "DB Sender".to_string(),
+                    allow_tenant_use: false,
+                    reset_base_url: Some("https://db.example.com".to_string()),
+                },
+                "public",
+            )
+            .await
+            .expect("store profile");
+
+        let dir = std::env::temp_dir().join(format!("keyrunes-email-key-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("key dir");
+        let key_path = dir.join("email.key");
+        std::fs::write(&key_path, format!("1:{}\n", "03".repeat(32))).expect("key file");
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+            .expect("key permissions");
+
+        let output = Command::new("./target/debug/cli")
+            .env("DATABASE_URL", &db_url)
+            .env("KEYRUNES_EMAIL_KEY_FILE", &key_path)
+            .env("SMTP_HOST", "conflicting.invalid")
+            .env("SMTP_PORT", "1")
+            .env("SMTP_USERNAME", "conflicting")
+            .env("SMTP_PASSWORD", "conflicting")
+            .env("FROM_EMAIL", "conflicting@example.com")
+            .env("FROM_NAME", "Conflicting")
+            .env("FRONTEND_URL", "http://conflicting.invalid")
+            .args(["email-config", "show", "--namespace", "public"])
+            .output()
+            .expect("run cli");
+        std::fs::remove_dir_all(&dir).ok();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "stderr: {stderr}");
+        assert!(stdout.contains("host: smtp.db.test"), "stdout: {stdout}");
+        assert!(stdout.contains("port: 2525"), "stdout: {stdout}");
+        assert!(
+            stdout.contains("from_email: db@example.com"),
+            "stdout: {stdout}"
+        );
+        assert!(!stdout.contains("conflicting"), "stdout: {stdout}");
     }
 }

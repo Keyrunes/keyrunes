@@ -464,6 +464,9 @@ impl keyrunes::repository::PasswordResetRepository for MockPasswordResetReposito
     async fn cleanup_expired_tokens_all(&self) -> Result<u64> {
         Ok(0)
     }
+    async fn delete_reset_token(&self, _token: &str, _namespace: &str) -> Result<u64> {
+        Ok(0)
+    }
 }
 
 #[allow(dead_code)]

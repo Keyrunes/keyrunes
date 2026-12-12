@@ -4,7 +4,7 @@ use crate::repository::{
     CreateSettings, GroupRepository, NewGroup, NewPasswordResetToken, NewUser,
     OrganizationRepository, PasswordResetRepository, Settings, SettingsRepository, UserRepository,
 };
-use crate::services::email_service::EmailService;
+use crate::services::email_service::PasswordResetMailer;
 use crate::services::jwt_service::JwtService;
 use anyhow::{Result, anyhow};
 use argon2::{Argon2, password_hash::PasswordHasher};
@@ -133,8 +133,7 @@ pub struct UserService<
     pub jwt_service: Arc<JwtService>,
     #[allow(dead_code)]
     pub settings_service: Arc<SettingsService<S>>,
-    pub email_service: Option<Arc<EmailService>>,
-    pub dev_reset_in_log: bool,
+    pub mailer: Option<Arc<dyn PasswordResetMailer>>,
 }
 
 impl<
@@ -153,7 +152,7 @@ impl<
         password_reset_repo: Arc<P>,
         jwt_service: Arc<JwtService>,
         settings_service: Arc<SettingsService<S>>,
-        email_service: Option<Arc<EmailService>>,
+        mailer: Option<Arc<dyn PasswordResetMailer>>,
     ) -> Self {
         Self {
             user_repo,
@@ -162,10 +161,7 @@ impl<
             password_reset_repo,
             jwt_service,
             settings_service,
-            email_service,
-            dev_reset_in_log: std::env::var("KEYRUNES_DEV_RESET_IN_LOG")
-                .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-                .unwrap_or(false),
+            mailer,
         }
     }
 
@@ -525,6 +521,18 @@ impl<
             .await;
 
         let token = self.generate_reset_token()?;
+
+        let mailer = self
+            .mailer
+            .as_ref()
+            .ok_or_else(|| anyhow!("email is not configured for this organization"))?;
+
+        // Resolve the profile and the origin's reset URL BEFORE persisting the
+        // token: a broken configuration must not leave a usable token behind.
+        mailer
+            .reset_link(&token, user.organization_id, namespace)
+            .await?;
+
         let ttl_hours = self.reset_token_ttl_hours().await;
         let expires_at = Utc::now() + Duration::hours(ttl_hours as i64);
 
@@ -538,39 +546,22 @@ impl<
             .create_reset_token(reset_token, namespace)
             .await?;
 
-        if let Some(email_service) = &self.email_service {
-            match email_service
-                .send_password_reset_email(&req.email, &token)
+        if let Err(_error) = mailer
+            .send_password_reset(&req.email, &token, user.organization_id, namespace)
+            .await
+        {
+            // The delivery failed: invalidate only this attempt's token. Other
+            // in-flight resets for the same user stay untouched.
+            tracing::error!("Failed to send password reset email");
+            if self
+                .password_reset_repo
+                .delete_reset_token(&token, namespace)
                 .await
+                .is_err()
             {
-                Ok(_) => {
-                    tracing::info!("Password reset email sent to {}", req.email);
-                }
-                Err(e) => {
-                    tracing::error!("Failed to send password reset email: {}", e);
-                }
+                tracing::error!("Failed to invalidate reset token after delivery failure");
             }
-        } else {
-            let base_url = match self
-                .settings_service
-                .get_setting_by_key_and_org("BASE_URL", Some(user.organization_id), namespace)
-                .await
-            {
-                Ok(Some(s)) => s.value,
-                _ => "http://localhost:3000".to_string(),
-            };
-
-            if self.dev_reset_in_log {
-                let reset_link = format!("{}/reset-password?forgot_password={}", base_url, token);
-                tracing::warn!(
-                    "⚠️ Email service not configured. Reset Link: {}",
-                    reset_link
-                );
-            } else {
-                tracing::warn!(
-                    "⚠️ Email service not configured. Password reset token issued (not logged). Use POST /api/admin/send_password_reset_email to deliver it."
-                );
-            }
+            return Err(anyhow!("failed to send password reset email"));
         }
 
         Ok(token)
@@ -1029,7 +1020,8 @@ impl<S: SettingsRepository> SettingsService<S> {
 mod tests {
     use super::*;
     use crate::repository::{
-        CreateSettings, Group, NewGroup, NewOrganization, Organization, Policy, Settings, User,
+        CreateSettings, Group, NewGroup, NewOrganization, Organization, PasswordResetToken, Policy,
+        Settings, User,
     };
     use anyhow::Result;
     use async_trait::async_trait;
@@ -1248,6 +1240,9 @@ mod tests {
         async fn cleanup_expired_tokens_all(&self) -> Result<u64> {
             Ok(0)
         }
+        async fn delete_reset_token(&self, _token: &str, _namespace: &str) -> Result<u64> {
+            Ok(0)
+        }
     }
 
     #[allow(dead_code)]
@@ -1439,5 +1434,223 @@ mod tests {
             .await;
         assert!(result_ws.is_ok());
         assert_eq!(result_ws.unwrap(), vec![123]);
+    }
+
+    #[derive(Default)]
+    struct RecordingPasswordResetRepository {
+        created: Mutex<Vec<String>>,
+        deleted: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl PasswordResetRepository for RecordingPasswordResetRepository {
+        async fn create_reset_token(
+            &self,
+            token: NewPasswordResetToken,
+            _namespace: &str,
+        ) -> Result<PasswordResetToken> {
+            self.created.lock().unwrap().push(token.token.clone());
+            Ok(PasswordResetToken {
+                token_id: 1,
+                user_id: token.user_id,
+                token: token.token,
+                expires_at: token.expires_at,
+                used_at: None,
+                created_at: Utc::now(),
+            })
+        }
+        async fn reset_password_atomic(
+            &self,
+            _password_hash: &str,
+            _token: &str,
+            _namespace: &str,
+        ) -> Result<Option<i64>> {
+            Ok(None)
+        }
+        async fn invalidate_user_tokens(&self, _user_id: i64, _namespace: &str) -> Result<u64> {
+            Ok(0)
+        }
+        async fn delete_reset_token(&self, token: &str, _namespace: &str) -> Result<u64> {
+            self.deleted.lock().unwrap().push(token.to_string());
+            Ok(1)
+        }
+        async fn cleanup_expired_tokens(&self, _namespace: &str) -> Result<()> {
+            Ok(())
+        }
+        async fn cleanup_expired_tokens_all(&self) -> Result<u64> {
+            Ok(0)
+        }
+    }
+
+    struct MockMailer {
+        link_fails: bool,
+        send_fails: bool,
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl MockMailer {
+        fn new(link_fails: bool, send_fails: bool) -> Self {
+            Self {
+                link_fails,
+                send_fails,
+                sent: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl PasswordResetMailer for MockMailer {
+        async fn reset_link(
+            &self,
+            token: &str,
+            _organization_id: i64,
+            _namespace: &str,
+        ) -> Result<String> {
+            if self.link_fails {
+                return Err(anyhow::anyhow!("no profile"));
+            }
+            Ok(format!(
+                "https://example.com/reset-password?forgot_password={token}"
+            ))
+        }
+        async fn send_password_reset(
+            &self,
+            _to_email: &str,
+            token: &str,
+            _organization_id: i64,
+            _namespace: &str,
+        ) -> Result<()> {
+            if self.send_fails {
+                return Err(anyhow::anyhow!("smtp delivery failed"));
+            }
+            self.sent.lock().unwrap().push(token.to_string());
+            Ok(())
+        }
+    }
+
+    fn forgot_password_user() -> User {
+        let now = Utc::now();
+        User {
+            user_id: 1,
+            external_id: Uuid::new_v4(),
+            organization_id: 1,
+            email: "user@example.com".to_string(),
+            username: "user".to_string(),
+            password_hash: "hash".to_string(),
+            first_login: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn forgot_password_service(
+        mailer: Option<Arc<MockMailer>>,
+        reset_repo: Arc<RecordingPasswordResetRepository>,
+    ) -> UserService<
+        MockUserRepository,
+        MockGroupRepository,
+        RecordingPasswordResetRepository,
+        MockSettingsRepository,
+        MockOrganizationRepository,
+    > {
+        let user_repo = Arc::new(MockUserRepository::new());
+        user_repo.users.lock().unwrap().push(forgot_password_user());
+        UserService::new(
+            user_repo,
+            Arc::new(MockGroupRepository),
+            Arc::new(MockOrganizationRepository),
+            reset_repo,
+            Arc::new(JwtService::new("0123456789ABCDEF0123456789ABCDEF")),
+            Arc::new(SettingsService::new(Arc::new(MockSettingsRepository))),
+            mailer.map(|mailer| mailer as Arc<dyn PasswordResetMailer>),
+        )
+    }
+
+    #[tokio::test]
+    async fn forgot_password_rolls_back_only_its_token_when_delivery_fails() {
+        let mailer = Arc::new(MockMailer::new(false, true));
+        let reset_repo = Arc::new(RecordingPasswordResetRepository::default());
+        let service = forgot_password_service(Some(mailer), reset_repo.clone());
+
+        let error = service
+            .forgot_password(
+                ForgotPasswordRequest {
+                    email: "user@example.com".to_string(),
+                },
+                "public",
+            )
+            .await
+            .unwrap_err();
+
+        let created = reset_repo.created.lock().unwrap().clone();
+        let deleted = reset_repo.deleted.lock().unwrap().clone();
+        assert_eq!(created.len(), 1);
+        assert_eq!(deleted, created);
+        let message = error.to_string();
+        assert!(!message.contains(&created[0]));
+        assert!(!message.contains("hash"));
+    }
+
+    #[tokio::test]
+    async fn forgot_password_does_not_create_a_token_when_the_link_cannot_be_built() {
+        let mailer = Arc::new(MockMailer::new(true, false));
+        let reset_repo = Arc::new(RecordingPasswordResetRepository::default());
+        let service = forgot_password_service(Some(mailer), reset_repo.clone());
+
+        assert!(
+            service
+                .forgot_password(
+                    ForgotPasswordRequest {
+                        email: "user@example.com".to_string(),
+                    },
+                    "public",
+                )
+                .await
+                .is_err()
+        );
+        assert!(reset_repo.created.lock().unwrap().is_empty());
+        assert!(reset_repo.deleted.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forgot_password_without_a_mailer_does_not_create_a_token() {
+        let reset_repo = Arc::new(RecordingPasswordResetRepository::default());
+        let service = forgot_password_service(None, reset_repo.clone());
+
+        assert!(
+            service
+                .forgot_password(
+                    ForgotPasswordRequest {
+                        email: "user@example.com".to_string(),
+                    },
+                    "public",
+                )
+                .await
+                .is_err()
+        );
+        assert!(reset_repo.created.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn forgot_password_success_creates_and_sends_the_same_token() {
+        let mailer = Arc::new(MockMailer::new(false, false));
+        let reset_repo = Arc::new(RecordingPasswordResetRepository::default());
+        let service = forgot_password_service(Some(mailer.clone()), reset_repo.clone());
+
+        let token = service
+            .forgot_password(
+                ForgotPasswordRequest {
+                    email: "user@example.com".to_string(),
+                },
+                "public",
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(*reset_repo.created.lock().unwrap(), vec![token.clone()]);
+        assert_eq!(*mailer.sent.lock().unwrap(), vec![token]);
+        assert!(reset_repo.deleted.lock().unwrap().is_empty());
     }
 }
