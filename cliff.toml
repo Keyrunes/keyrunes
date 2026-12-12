@@ -92,6 +92,9 @@ commit_parsers = [
     { message = "^style", group = "<!-- 5 -->🎨 Styling" },
     { message = "^test", group = "<!-- 6 -->🧪 Testing" },
     { message = "^chore\\(release\\): prepare for", skip = true },
+    # The v0.5.0 tag was moved to include the follow-up changelog/config
+    # commits; the bare release commit itself adds nothing to the section.
+    { message = "^chore\\(release\\): v0\\.5\\.0$", skip = true },
     { message = "^chore\\(deps.*\\)", skip = true },
     { message = "^chore\\(pr\\)", skip = true },
     { message = "^chore\\(pull\\)", skip = true },
