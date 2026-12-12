@@ -31,6 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hex = "0.4.3"
 futures = "0.3"
 secrecy = { version = "0.10.3", features = ["serde"] }
+chacha20poly1305 = "0.10"
 tower = "0.5"
 lettre = { version = "0.11", features = ["tokio1", "tokio1-native-tls", "smtp-transport", "builder"] }
 josekit = "0.10.4"

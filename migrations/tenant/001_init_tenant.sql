@@ -76,3 +76,22 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+
+-- Email sending configuration for this organization (SMTP password is AEAD-encrypted)
+CREATE TABLE IF NOT EXISTS email_config (
+    email_config_id BIGSERIAL PRIMARY KEY,
+    organization_id BIGINT NOT NULL UNIQUE REFERENCES public.organizations(organization_id) ON DELETE CASCADE,
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    host TEXT NOT NULL,
+    port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    username TEXT NOT NULL,
+    password_ciphertext BYTEA NOT NULL,
+    password_nonce BYTEA NOT NULL,
+    key_version INTEGER NOT NULL CHECK (key_version > 0),
+    from_email TEXT NOT NULL,
+    from_name TEXT NOT NULL,
+    allow_tenant_use BOOLEAN NOT NULL DEFAULT FALSE,
+    reset_base_url TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

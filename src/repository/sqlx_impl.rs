@@ -1044,6 +1044,20 @@ impl PasswordResetRepository for PgPasswordResetRepository {
         Ok(res.rows_affected())
     }
 
+    async fn delete_reset_token(&self, token: &str, namespace: &str) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(set_search_path_sql(namespace))
+            .execute(&mut *tx)
+            .await?;
+
+        let res = sqlx::query("DELETE FROM password_reset_tokens WHERE token = $1")
+            .bind(token)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected())
+    }
+
     async fn cleanup_expired_tokens(&self, namespace: &str) -> Result<()> {
         let mut tx = self.pool.begin().await?;
         sqlx::query(set_search_path_sql(namespace))
@@ -1173,12 +1187,18 @@ impl OrganizationRepository for PgOrganizationRepository {
         .await?;
 
         sqlx::query(sqlx::AssertSqlSafe(format!(
+            "ALTER TABLE \"{}\".groups DROP CONSTRAINT IF EXISTS groups_name_org_key",
+            schema_name
+        )))
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "ALTER TABLE \"{}\".groups ADD CONSTRAINT groups_name_org_key UNIQUE (name, organization_id)",
             schema_name
         )))
         .execute(&mut *tx)
-        .await
-        .ok();
+        .await?;
 
         tx.commit().await?;
 
@@ -1226,5 +1246,201 @@ impl OrganizationRepository for PgOrganizationRepository {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+}
+
+/// PostgreSQL e-mail configuration storage.
+///
+/// The table is always referenced with an explicit, validated schema
+/// qualifier. Relying on `search_path` alone would let a tenant schema that
+/// lacks the table silently fall through to `public.email_config`, which is the
+/// exact implicit sharing the resolver must never perform.
+pub struct PgEmailConfigRepository {
+    pub pool: PgPool,
+}
+
+impl PgEmailConfigRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+/// The namespace is a PostgreSQL identifier, so it may only contain
+/// `[A-Za-z0-9_]`. The organization registry lookup performed by every method
+/// additionally proves that the caller owns this namespace.
+fn validate_email_namespace(namespace: &str) -> Result<&str> {
+    if namespace.is_empty()
+        || !namespace
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(anyhow::anyhow!("invalid namespace"));
+    }
+    Ok(namespace)
+}
+
+async fn assert_organization_in_namespace(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: i64,
+    namespace: &str,
+) -> Result<()> {
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM organizations WHERE organization_id = $1 AND namespace = $2",
+    )
+    .bind(organization_id)
+    .bind(namespace)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if exists.is_none() {
+        return Err(anyhow::anyhow!(
+            "organization is not registered in the requested namespace"
+        ));
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl EmailConfigRepository for PgEmailConfigRepository {
+    async fn find_by_organization(
+        &self,
+        organization_id: i64,
+        namespace: &str,
+    ) -> Result<Option<EmailConfig>> {
+        let namespace = validate_email_namespace(namespace)?;
+        let mut tx = self.pool.begin().await?;
+        assert_organization_in_namespace(&mut tx, organization_id, namespace).await?;
+
+        let sql = format!(
+            r#"SELECT email_config_id, organization_id, enabled, host, port, username,
+                      password_ciphertext, password_nonce, key_version, from_email,
+                      from_name, allow_tenant_use, reset_base_url, created_at, updated_at
+               FROM "{}".email_config WHERE organization_id = $1"#,
+            namespace
+        );
+        let rec = sqlx::query_as::<_, EmailConfig>(sqlx::AssertSqlSafe(sql))
+            .bind(organization_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(rec)
+    }
+
+    async fn upsert(&self, config: NewEmailConfig, namespace: &str) -> Result<EmailConfig> {
+        let namespace = validate_email_namespace(namespace)?;
+        let mut tx = self.pool.begin().await?;
+        assert_organization_in_namespace(&mut tx, config.organization_id, namespace).await?;
+
+        let sql = format!(
+            r#"INSERT INTO "{}".email_config
+                   (organization_id, enabled, host, port, username, password_ciphertext,
+                    password_nonce, key_version, from_email, from_name, allow_tenant_use,
+                    reset_base_url)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+               ON CONFLICT (organization_id) DO UPDATE SET
+                   enabled = EXCLUDED.enabled,
+                   host = EXCLUDED.host,
+                   port = EXCLUDED.port,
+                   username = EXCLUDED.username,
+                   password_ciphertext = EXCLUDED.password_ciphertext,
+                   password_nonce = EXCLUDED.password_nonce,
+                   key_version = EXCLUDED.key_version,
+                   from_email = EXCLUDED.from_email,
+                   from_name = EXCLUDED.from_name,
+                   allow_tenant_use = EXCLUDED.allow_tenant_use,
+                   reset_base_url = EXCLUDED.reset_base_url,
+                   updated_at = now()
+               RETURNING email_config_id, organization_id, enabled, host, port, username,
+                         password_ciphertext, password_nonce, key_version, from_email,
+                         from_name, allow_tenant_use, reset_base_url, created_at, updated_at"#,
+            namespace
+        );
+        let rec = sqlx::query_as::<_, EmailConfig>(sqlx::AssertSqlSafe(sql))
+            .bind(config.organization_id)
+            .bind(config.enabled)
+            .bind(config.host)
+            .bind(config.port)
+            .bind(config.username)
+            .bind(config.password_ciphertext)
+            .bind(config.password_nonce)
+            .bind(config.key_version)
+            .bind(config.from_email)
+            .bind(config.from_name)
+            .bind(config.allow_tenant_use)
+            .bind(config.reset_base_url)
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(rec)
+    }
+
+    async fn set_enabled(
+        &self,
+        organization_id: i64,
+        enabled: bool,
+        namespace: &str,
+    ) -> Result<bool> {
+        let namespace = validate_email_namespace(namespace)?;
+        let mut tx = self.pool.begin().await?;
+        assert_organization_in_namespace(&mut tx, organization_id, namespace).await?;
+
+        let sql = format!(
+            r#"UPDATE "{}".email_config SET enabled = $2, updated_at = now()
+               WHERE organization_id = $1"#,
+            namespace
+        );
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(organization_id)
+            .bind(enabled)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn update_secret(
+        &self,
+        organization_id: i64,
+        password_ciphertext: &[u8],
+        password_nonce: &[u8],
+        key_version: i32,
+        namespace: &str,
+    ) -> Result<bool> {
+        let namespace = validate_email_namespace(namespace)?;
+        let mut tx = self.pool.begin().await?;
+        assert_organization_in_namespace(&mut tx, organization_id, namespace).await?;
+
+        let sql = format!(
+            r#"UPDATE "{}".email_config
+               SET password_ciphertext = $2, password_nonce = $3, key_version = $4,
+                   updated_at = now()
+               WHERE organization_id = $1"#,
+            namespace
+        );
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(organization_id)
+            .bind(password_ciphertext)
+            .bind(password_nonce)
+            .bind(key_version)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    async fn delete(&self, organization_id: i64, namespace: &str) -> Result<bool> {
+        let namespace = validate_email_namespace(namespace)?;
+        let mut tx = self.pool.begin().await?;
+        assert_organization_in_namespace(&mut tx, organization_id, namespace).await?;
+
+        let sql = format!(
+            r#"DELETE FROM "{}".email_config WHERE organization_id = $1"#,
+            namespace
+        );
+        let res = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(organization_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(res.rows_affected() > 0)
     }
 }

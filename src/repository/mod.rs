@@ -274,6 +274,9 @@ pub trait PasswordResetRepository: Send + Sync + 'static {
         namespace: &str,
     ) -> Result<Option<i64>>;
     async fn invalidate_user_tokens(&self, user_id: i64, namespace: &str) -> Result<u64>;
+    /// Delete one specific reset token. Used to roll back only the token of a
+    /// failed delivery attempt without touching other in-flight resets.
+    async fn delete_reset_token(&self, token: &str, namespace: &str) -> Result<u64>;
     async fn cleanup_expired_tokens(&self, namespace: &str) -> Result<()>;
     async fn cleanup_expired_tokens_all(&self) -> Result<u64>;
 }
@@ -315,6 +318,112 @@ pub trait SettingsRepository: Send + Sync + 'static {
     async fn get_all_settings(&self, namespace: &str) -> Result<Vec<Settings>>;
     async fn update_settings_by_key(&self, key: &str, value: &str, namespace: &str) -> Result<()>;
     async fn delete_settings_by_key(&self, key: &str, namespace: &str) -> Result<()>;
+}
+
+/// One organization's e-mail sending profile.
+///
+/// The SMTP password is only ever held as AEAD ciphertext; decryption belongs
+/// to the e-mail configuration service, which owns the external key.
+#[derive(sqlx::FromRow, Clone)]
+pub struct EmailConfig {
+    pub email_config_id: i64,
+    pub organization_id: i64,
+    pub enabled: bool,
+    pub host: String,
+    pub port: i32,
+    pub username: String,
+    pub password_ciphertext: Vec<u8>,
+    pub password_nonce: Vec<u8>,
+    pub key_version: i32,
+    pub from_email: String,
+    pub from_name: String,
+    pub allow_tenant_use: bool,
+    pub reset_base_url: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl std::fmt::Debug for EmailConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmailConfig")
+            .field("email_config_id", &self.email_config_id)
+            .field("organization_id", &self.organization_id)
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password_ciphertext", &"<redacted>")
+            .field("password_nonce", &"<redacted>")
+            .field("key_version", &self.key_version)
+            .field("from_email", &self.from_email)
+            .field("from_name", &self.from_name)
+            .field("allow_tenant_use", &self.allow_tenant_use)
+            .field("reset_base_url", &self.reset_base_url)
+            .field("created_at", &self.created_at)
+            .field("updated_at", &self.updated_at)
+            .finish()
+    }
+}
+
+/// Values needed to create or replace an e-mail profile.
+#[derive(Clone)]
+pub struct NewEmailConfig {
+    pub organization_id: i64,
+    pub enabled: bool,
+    pub host: String,
+    pub port: i32,
+    pub username: String,
+    pub password_ciphertext: Vec<u8>,
+    pub password_nonce: Vec<u8>,
+    pub key_version: i32,
+    pub from_email: String,
+    pub from_name: String,
+    pub allow_tenant_use: bool,
+    pub reset_base_url: Option<String>,
+}
+
+impl std::fmt::Debug for NewEmailConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewEmailConfig")
+            .field("organization_id", &self.organization_id)
+            .field("enabled", &self.enabled)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password_ciphertext", &"<redacted>")
+            .field("password_nonce", &"<redacted>")
+            .field("key_version", &self.key_version)
+            .field("from_email", &self.from_email)
+            .field("from_name", &self.from_name)
+            .field("allow_tenant_use", &self.allow_tenant_use)
+            .field("reset_base_url", &self.reset_base_url)
+            .finish()
+    }
+}
+
+#[async_trait]
+pub trait EmailConfigRepository: Send + Sync + 'static {
+    async fn find_by_organization(
+        &self,
+        organization_id: i64,
+        namespace: &str,
+    ) -> Result<Option<EmailConfig>>;
+    async fn upsert(&self, config: NewEmailConfig, namespace: &str) -> Result<EmailConfig>;
+    async fn set_enabled(
+        &self,
+        organization_id: i64,
+        enabled: bool,
+        namespace: &str,
+    ) -> Result<bool>;
+    async fn update_secret(
+        &self,
+        organization_id: i64,
+        password_ciphertext: &[u8],
+        password_nonce: &[u8],
+        key_version: i32,
+        namespace: &str,
+    ) -> Result<bool>;
+    async fn delete(&self, organization_id: i64, namespace: &str) -> Result<bool>;
 }
 
 #[async_trait]
